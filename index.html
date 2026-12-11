@@ -220,6 +220,7 @@ a{color:#16130F}a:hover{color:#000}
   .bk-escribiendo i{width:7px;height:7px;border-radius:50%;background:#5A544C;animation:bk-p 1s infinite}
   .bk-escribiendo i:nth-child(2){animation-delay:.15s}.bk-escribiendo i:nth-child(3){animation-delay:.3s}
   @keyframes bk-p{0%,100%{opacity:.25}50%{opacity:1}}
+  #bk-turnstile{display:flex;justify-content:center}
   #bk-form{display:flex;gap:8px;padding:12px;border-top:1px solid #DDD8CF;background:#F3F1EC}
   #bk-form textarea{flex:1;resize:none;border:1.5px solid #16130F;border-radius:14px;padding:10px 12px;font:16px 'Bricolage Grotesque',sans-serif;max-height:110px;background:#fff;color:#16130F}
   #bk-form textarea:focus{outline:2px solid #FF6B1A;outline-offset:1px}
@@ -239,18 +240,24 @@ a{color:#16130F}a:hover{color:#000}
     <button type="button" id="bk-cerrar" aria-label="Cerrar chat">×</button>
   </header>
   <div id="bk-msgs" aria-live="polite"></div>
+  <div id="bk-turnstile"></div>
   <form id="bk-form">
     <textarea id="bk-texto" rows="1" maxlength="600" placeholder="Escribí tu consulta…" aria-label="Tu mensaje"></textarea>
     <button type="submit" id="bk-enviar">Enviar</button>
   </form>
   <div id="bk-aviso">Asistente con IA · puede equivocarse · no compartas datos sensibles</div>
 </section>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=bkTurnstileListo" async defer></script>
 <script>
 (function(){
   var API = "https://chat.blinkystudio.com.ar";
+  // Site Key pública del widget de Cloudflare Turnstile (es pública, no es un secreto)
+  var TURNSTILE_SITEKEY = "0x4AAAAAAGriHRBUx82lKwhF";
+  var ESPERA_TOKEN_MS = 15000;
   var SALUDO = "¡Hola! 👋 Soy el asistente virtual de Blinky Studio. ¿En qué te puedo ayudar?";
   var SUGERENCIAS = ["¿Qué hacen?", "Quiero un bot de WhatsApp", "Pedir una demo del sistema para servicio técnico"];
   var hist = [], ocupado = false;
+  var tsId = null, tsToken = null, tsEspera = null;
   try { sessionStorage.removeItem("bk-chat"); } catch (e) {}
   var $ = function (id) { return document.getElementById(id); };
   var caja = $("bk-msgs"), ta = $("bk-texto");
@@ -269,8 +276,34 @@ a{color:#16130F}a:hover{color:#000}
     }
     abajo();
   }
-  function abrir() { $("bk-chat").classList.add("abierto"); $("bk-chat-btn").style.display = "none"; pintar(); setTimeout(function () { ta.focus(); }, 50); }
+  function abrir() { $("bk-chat").classList.add("abierto"); $("bk-chat-btn").style.display = "none"; prepararTurnstile(); pintar(); setTimeout(function () { ta.focus(); }, 50); }
   function cerrar() { $("bk-chat").classList.remove("abierto"); $("bk-chat-btn").style.display = ""; }
+
+  function prepararTurnstile() {
+    if (tsId !== null || !window.turnstile) return;
+    try {
+      tsId = window.turnstile.render("#bk-turnstile", {
+        sitekey: TURNSTILE_SITEKEY, appearance: "interaction-only", language: "es", action: "chat",
+        callback: function (t) { tsToken = t; if (tsEspera) { var f = tsEspera; tsEspera = null; f(t); } },
+        "expired-callback": function () { tsToken = null; },
+        "error-callback": function () { tsToken = null; }
+      });
+    } catch (e) { tsId = null; }
+  }
+  window.bkTurnstileListo = function () { if ($("bk-chat").classList.contains("abierto")) prepararTurnstile(); };
+  // Entrega un token fresco (uno por mensaje) y arranca a generar el siguiente; cb se llama una sola vez (token o null)
+  function conToken(cb) {
+    function tomar() {
+      var t = tsToken; tsToken = null;
+      if (tsId !== null) { try { window.turnstile.reset(tsId); } catch (e) {} }
+      cb(t);
+    }
+    if (tsToken) { tomar(); return; }
+    var espera = function () { tomar(); };
+    tsEspera = espera;
+    prepararTurnstile();
+    setTimeout(function () { if (tsEspera === espera) { tsEspera = null; cb(null); } }, ESPERA_TOKEN_MS);
+  }
 
   function enviar(texto) {
     texto = (texto || "").trim();
@@ -278,15 +311,23 @@ a{color:#16130F}a:hover{color:#000}
     ocupado = true; $("bk-enviar").disabled = true;
     hist.push({ role: "user", content: texto }); pintar();
     var esc = document.createElement("div"); esc.className = "bk-escribiendo"; esc.innerHTML = "<i></i><i></i><i></i>"; caja.appendChild(esc); abajo();
-    fetch(API, { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ messages: hist.map(function (m) { return { role: m.role, content: m.content }; }) }) })
-      .then(function (r) { return r.json(); })
-      .then(function (d) {
-        if (d.reply) hist.push({ role: "assistant", content: d.reply, wa: d.whatsapp || null });
-        else hist.push({ role: "assistant", content: "Ahora no puedo responder 😕 Escribinos por WhatsApp y te contestamos enseguida.", wa: "https://wa.me/5491123177277" });
-      })
-      .catch(function () { hist.push({ role: "assistant", content: "No me pude conectar 😕 Escribinos por WhatsApp y te respondemos.", wa: "https://wa.me/5491123177277" }); })
-      .then(function () { ocupado = false; $("bk-enviar").disabled = false; pintar(); ta.focus(); });
+    function terminar() { ocupado = false; $("bk-enviar").disabled = false; pintar(); ta.focus(); }
+    conToken(function (token) {
+      if (!token) {
+        hist.push({ role: "assistant", content: "No pude verificar que seas una persona 🤖 Probá de nuevo o escribinos por WhatsApp.", wa: "https://wa.me/5491123177277" });
+        terminar();
+        return;
+      }
+      fetch(API, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messages: hist.map(function (m) { return { role: m.role, content: m.content }; }), token: token }) })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          if (d.reply) hist.push({ role: "assistant", content: d.reply, wa: d.whatsapp || null });
+          else hist.push({ role: "assistant", content: "Ahora no puedo responder 😕 Escribinos por WhatsApp y te contestamos enseguida.", wa: "https://wa.me/5491123177277" });
+        })
+        .catch(function () { hist.push({ role: "assistant", content: "No me pude conectar 😕 Escribinos por WhatsApp y te respondemos.", wa: "https://wa.me/5491123177277" }); })
+        .then(terminar);
+    });
   }
 
   $("bk-chat-btn").onclick = abrir;
